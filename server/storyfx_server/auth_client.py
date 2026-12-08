@@ -56,8 +56,19 @@ class AuthClient:
                                     {'email': email, 'password': password}))
 
     def refresh(self, refresh):
-        return self.tokens(self.call('POST', '/auth/v1/token?grant_type=refresh_token',
-                                    {'refresh_token': refresh}))
+        # Rotation only: the caller stores the new pair before any owner check,
+        # because GoTrue has already retired the previous refresh token.
+        return self.rotated(self.call('POST', '/auth/v1/token?grant_type=refresh_token',
+                                      {'refresh_token': refresh}))
+
+    def rotated(self, payload):
+        if not isinstance(payload, dict):
+            raise DomainError('AUTH_UNAVAILABLE', 503)
+        required = ('access_token', 'refresh_token')
+        if any(not isinstance(payload.get(key), str) or not payload[key] for key in required):
+            raise DomainError('AUTH_UNAVAILABLE', 503)
+        return {**{key: payload[key] for key in required},
+                'expires_at': int(payload.get('expires_at') or self.clock() + payload.get('expires_in', 3600))}
 
     def verify_otp(self, email, code):
         return self.tokens(self.call('POST', '/auth/v1/verify',
