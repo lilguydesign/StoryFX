@@ -53,10 +53,7 @@ class AuthSessions:
                 raise DomainError('UNAUTHORIZED', 401)
             tokens = self.decrypt(row['ciphertext'])
             if tokens['expires_at'] <= self.store.clock() + 60:
-                refreshed = self.client.refresh(tokens['refresh_token'])
-                if refreshed['id'] != row['subject']:
-                    raise DomainError('UNAUTHORIZED', 401)
-                tokens = refreshed
+                tokens = self._rotate(session_id, tokens)
             user = self.client.owner(tokens['access_token'])
             if user['id'] != row['subject']:
                 raise DomainError('UNAUTHORIZED', 401)
@@ -66,6 +63,27 @@ class AuthSessions:
             if not changed:
                 raise DomainError('UNAUTHORIZED', 401)
             return {**user, 'session_id': session_id, 'tokens': tokens}
+
+    def _rotate(self, session_id, tokens):
+        try:
+            fresh = self.client.refresh(tokens['refresh_token'])
+        except DomainError as error:
+            if error.code == 'AUTH_REFUSED':
+                # GoTrue revoked this refresh token: retrying it can never work.
+                # Forget the session so polling agents get 401 without a call.
+                self._forget(session_id)
+            raise
+        tokens = {**tokens, 'access_token': fresh['access_token'],
+                  'refresh_token': fresh['refresh_token'], 'expires_at': fresh['expires_at']}
+        with self.store.transaction() as db:
+            db.execute('UPDATE auth_sessions SET ciphertext=? WHERE id=?',
+                       (self.encrypt(tokens), session_id))
+        return tokens
+
+    def _forget(self, session_id):
+        with self.store.transaction() as db:
+            db.execute('DELETE FROM auth_password_verifications WHERE session_id=?', (session_id,))
+            db.execute('DELETE FROM auth_sessions WHERE id=?', (session_id,))
 
     def delete(self, cookie):
         with self.lock, self.store.transaction() as db:
